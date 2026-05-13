@@ -1,0 +1,4 @@
+telethon
+python-telegram-bot[job-queue,socks]
+python-dotenv
+PySocks

@@ -53,6 +53,7 @@ BTN_TARGET = "📥 Выбрать цель"
 BTN_CURRENT = "⚙️ Текущие настройки"
 BTN_RUN = "🚀 Запуск"
 BTN_IMPORT_SESSION = "📎 Импорт .session"
+BTN_BACK = "⬅ Назад"
 
 
 @dataclass
@@ -74,6 +75,10 @@ def main_menu_markup() -> ReplyKeyboardMarkup:
         ],
         resize_keyboard=True,
     )
+
+
+def back_only_markup() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup([[BTN_BACK]], resize_keyboard=True)
 
 
 def load_data() -> dict[str, Any]:
@@ -615,7 +620,8 @@ async def start_login_for_account(
         return (
             "Код отправлен в Telegram.\n"
             "Пришли сюда код (например: 12345).\n"
-            "Если запросит 2FA — пришли просто пароль."
+            "Если запросит 2FA — пришли просто пароль.\n"
+            "Чтобы выйти, нажми '⬅ Назад'."
         )
     except RPCError as exc:
         if client:
@@ -771,7 +777,10 @@ async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     account_name = context.args[0]
     data = load_data()
     result = await start_login_for_account(account_name, update.effective_user.id, context, data)
-    await update.message.reply_text(result)
+    if result.startswith("Код отправлен"):
+        await update.message.reply_text(result, reply_markup=back_only_markup())
+    else:
+        await update.message.reply_text(result)
 
 
 async def cmd_chats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1034,6 +1043,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         name = payload.split(":", 1)[1]
         result = await start_login_for_account(name, user_id, context, data)
         await query.edit_message_text(result)
+        if result.startswith("Код отправлен"):
+            await query.message.reply_text("Режим ввода кода активен.", reply_markup=back_only_markup())
         return
 
     if payload.startswith("src_toggle:"):
@@ -1077,6 +1088,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await query.edit_message_text(
             "Отправь ссылку на target чат.\nПример: @targetchat или https://t.me/targetchat"
         )
+        await query.message.reply_text("Для отмены нажми '⬅ Назад'.", reply_markup=back_only_markup())
         return
 
     if payload == "parse_back":
@@ -1129,16 +1141,50 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     pending: dict[int, PendingLogin] = context.bot_data.setdefault("pending_login", {})
     clients: dict[int, TelegramClient] = context.bot_data.setdefault("login_client", {})
     input_mode: dict[int, str] = context.bot_data.setdefault("input_mode", {})
+    account_draft: dict[int, dict[str, str]] = context.bot_data.setdefault("account_draft", {})
 
-    if input_mode.get(user_id) == "await_add_account":
-        parts = text.split()
-        if len(parts) < 2:
+    if text == BTN_BACK:
+        if user_id in pending:
+            client = clients.pop(user_id, None)
+            pending.pop(user_id, None)
+            if client is not None:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+        input_mode.pop(user_id, None)
+        account_draft.pop(user_id, None)
+        state["pending_parse_link"] = ""
+        save_data(data)
+        await update.message.reply_text("Возврат в меню.", reply_markup=main_menu_markup())
+        return
+
+    if input_mode.get(user_id) == "await_add_account_name":
+        name = text.strip().replace(" ", "_")
+        if not name:
+            await update.message.reply_text("Имя аккаунта не должно быть пустым.", reply_markup=back_only_markup())
+            return
+        draft = account_draft.setdefault(user_id, {})
+        draft["name"] = name
+        input_mode[user_id] = "await_add_account_phone"
+        await update.message.reply_text("Теперь отправь номер телефона аккаунта.", reply_markup=back_only_markup())
+        return
+
+    if input_mode.get(user_id) == "await_add_account_phone":
+        draft = account_draft.get(user_id, {})
+        name = draft.get("name", "").strip()
+        phone = text.strip()
+        if not name:
+            input_mode.pop(user_id, None)
+            account_draft.pop(user_id, None)
             await update.message.reply_text(
-                "Неверный формат.\n"
-                "Отправь: name phone"
+                "Сессия добавления сброшена. Начни заново: '➕ Добавить аккаунт'.",
+                reply_markup=main_menu_markup(),
             )
             return
-        name, phone = parts[0], parts[1]
+        if not phone:
+            await update.message.reply_text("Номер телефона не должен быть пустым.", reply_markup=back_only_markup())
+            return
         accounts = data.setdefault("accounts", {})
         current = accounts.get(name, {})
         accounts[name] = {
@@ -1148,6 +1194,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "last_check": current.get("last_check", ""),
         }
         input_mode.pop(user_id, None)
+        account_draft.pop(user_id, None)
         save_data(data)
         await update.message.reply_text(
             f"Аккаунт '{name}' добавлен.",
@@ -1191,7 +1238,10 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 f"Пропущено дублей: {result['duplicated']}"
             )
             return
-        await update.message.reply_text(result.get("message", "Не удалось распарсить чат."))
+        await update.message.reply_text(
+            result.get("message", "Не удалось распарсить чат."),
+            reply_markup=back_only_markup(),
+        )
         return
 
     if input_mode.get(user_id) == "await_target_link":
@@ -1214,7 +1264,10 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await update.message.reply_text(f"Цель сохранена: {result['target_title']}")
             return
 
-        await update.message.reply_text(result.get("message", "Не удалось выбрать target чат."))
+        await update.message.reply_text(
+            result.get("message", "Не удалось выбрать target чат."),
+            reply_markup=back_only_markup(),
+        )
         return
 
     if user_id in pending:
@@ -1254,12 +1307,15 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     await client.disconnect()
                 except SessionPasswordNeededError:
                     login.need_password = True
-                    await update.message.reply_text("Нужен пароль 2FA. Отправь просто пароль.")
+                    await update.message.reply_text(
+                        "Нужен пароль 2FA. Отправь просто пароль.",
+                        reply_markup=back_only_markup(),
+                    )
                 return
 
             if pass_value:
                 if not login.need_password:
-                    await update.message.reply_text("Сначала отправь код из Telegram.")
+                    await update.message.reply_text("Сначала отправь код из Telegram.", reply_markup=back_only_markup())
                     return
                 await client.sign_in(password=pass_value)
                 await update.message.reply_text(
@@ -1271,18 +1327,19 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 await client.disconnect()
                 return
 
-            await update.message.reply_text("Отправь код из Telegram, либо пароль 2FA (если запросило).")
+            await update.message.reply_text(
+                "Отправь код из Telegram, либо пароль 2FA (если запросило).",
+                reply_markup=back_only_markup(),
+            )
             return
         except RPCError as exc:
             await update.message.reply_text(f"Ошибка авторизации: {exc.__class__.__name__}")
             return
 
     if text == BTN_ADD_ACCOUNT:
-        input_mode[user_id] = "await_add_account"
-        await update.message.reply_text(
-            "Отправь данные аккаунта одной строкой:\n"
-            "name phone"
-        )
+        input_mode[user_id] = "await_add_account_name"
+        account_draft.pop(user_id, None)
+        await update.message.reply_text("Отправь имя аккаунта.", reply_markup=back_only_markup())
         return
 
     if text == BTN_ACCOUNTS:
@@ -1321,7 +1378,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         input_mode[user_id] = "await_parse_link"
         await update.message.reply_text(
             "Отправь ссылку на чат/канал для парса.\n"
-            "Пример: @chatname или https://t.me/chatname"
+            "Пример: @chatname или https://t.me/chatname",
+            reply_markup=back_only_markup(),
         )
         return
 
@@ -1396,10 +1454,31 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         "last_check": current.get("last_check", ""),
     }
     state["selected_account"] = account_name
+
+    check_message = ""
+    check_status = "unknown"
+    try:
+        cfg = build_account_config(account_name, accounts[account_name])
+        client = await connect_telegram_client_with_fallback(cfg.session_name, cfg.api_id, cfg.api_hash)
+        try:
+            if await client.is_user_authorized():
+                check_status = "ok"
+                check_message = "Сессия валидна, аккаунт сразу готов к работе."
+            else:
+                check_status = "expired"
+                check_message = "Сессия загружена, но не авторизована. Нажми 'Войти в аккаунт'."
+        finally:
+            await client.disconnect()
+    except Exception as exc:
+        check_status = f"error:{exc.__class__.__name__}"
+        check_message = "Сессию добавил, но сейчас не удалось проверить авторизацию."
+
+    accounts[account_name]["status"] = check_status
+    accounts[account_name]["last_check"] = datetime.now(timezone.utc).isoformat()
     save_data(data)
 
     await update.message.reply_text(
-        f".session импортирован. Аккаунт '{account_name}' добавлен и выбран.",
+        f".session импортирован. Аккаунт '{account_name}' добавлен и выбран.\n{check_message}",
         reply_markup=main_menu_markup(),
     )
 
